@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Processador de Refeições</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header / Titlebar -->
+        <header class="titlebar">
+            <div class="titlebar-dots">
+                <span class="dot dot-red"></span>
+                <span class="dot dot-yellow"></span>
+                <span class="dot dot-green"></span>
+            </div>
+            <h1 class="titlebar-title">Processador de Refeições</h1>
+            <span class="version-badge">v2.0</span>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Header Section -->
+            <section class="header-section">
+                <div class="icon-container">
+                    <div class="app-icon">
+                        <span class="icon-emoji">🍽</span>
+                    </div>
+                </div>
+                <div class="header-text">
+                    <h2>Quantitativo de Refeições</h2>
+                    <p class="subtitle">
+                        <span class="tag tag-positive">Positivo</span>
+                        <span class="separator">·</span>
+                        <span class="tag tag-boreo">Boreo</span>
+                        <span class="separator">—</span>
+                        Consolidador de relatórios
+                    </p>
+                </div>
+            </section>
+
+            <div class="separator"></div>
+
+            <!-- Files Section -->
+            <section class="files-section">
+                <h3 class="section-label">ARQUIVOS DE ENTRADA</h3>
+
+                <!-- Boreo Card -->
+                <div class="file-card" id="card-boreo">
+                    <div class="accent-bar" id="bar-boreo"></div>
+                    <div class="file-icon boreo-icon">B</div>
+                    <div class="file-info">
+                        <span class="file-label">Boreo</span>
+                        <span class="file-hint" id="hint-boreo">Nenhum arquivo selecionado</span>
+                    </div>
+                    <div class="file-actions">
+                        <span class="status-chip" id="chip-boreo">Vazio</span>
+                        <label class="file-button">
+                            Selecionar
+                            <input type="file" id="file-boreo" accept=".xlsx" hidden>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Positivo Card -->
+                <div class="file-card" id="card-positivo">
+                    <div class="accent-bar" id="bar-positivo"></div>
+                    <div class="file-icon positivo-icon">P</div>
+                    <div class="file-info">
+                        <span class="file-label">Positivo</span>
+                        <span class="file-hint" id="hint-positivo">Nenhum arquivo selecionado</span>
+                    </div>
+                    <div class="file-actions">
+                        <span class="status-chip" id="chip-positivo">Vazio</span>
+                        <label class="file-button">
+                            Selecionar
+                            <input type="file" id="file-positivo" accept=".xlsx" hidden>
+                        </label>
+                    </div>
+                </div>
+            </section>
+
+            <div class="separator"></div>
+
+            <!-- Action Section -->
+            <section class="action-section">
+                <button class="process-button" id="btn-processar" disabled>
+                    <span class="btn-icon">▶</span>
+                    Processar e Gerar Relatório
+                </button>
+                <p class="action-hint" id="action-hint">Selecione os dois arquivos para habilitar o processamento</p>
+            </section>
+
+            <!-- Progress Section -->
+            <section class="progress-section" id="progress-section" style="display: none;">
+                <div class="progress-header">
+                    <span class="progress-label">Progresso</span>
+                    <span class="progress-pct" id="progress-pct"></span>
+                </div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="progress-fill"></div>
+                </div>
+            </section>
+
+            <!-- Console Section -->
+            <section class="console-section">
+                <div class="console-header">
+                    <span class="console-label">LOG DE EXECUÇÃO</span>
+                    <span class="status-text" id="status-text">● Aguardando</span>
+                </div>
+                <div class="console-container">
+                    <div class="console-top-bar">
+                        <span>console</span>
+                    </div>
+                    <div class="console-content" id="console-output">
+                        <p class="log-entry log-dim">[00:00:00] Sistema iniciado — aguardando seleção de arquivos</p>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="/static/js/app.js"></script>
+</body>
+</html>
