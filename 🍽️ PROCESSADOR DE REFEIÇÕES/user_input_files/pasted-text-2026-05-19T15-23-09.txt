@@ -1,0 +1,1696 @@
+"""
+🍽️ PROCESSADOR DE REFEIÇÕES — Interface Redesenhada v2
+"""
+
+# ══════════════════════════════════════════════════════════════════
+#  MODO DESENVOLVEDOR
+#  DEV_MODE = True  → pula login automaticamente (desenvolvimento)
+#  DEV_MODE = False → exige login (produção)
+# ══════════════════════════════════════════════════════════════════
+DEV_MODE = False
+
+import sys
+import subprocess
+import os
+import sqlite3
+import hashlib
+import secrets
+import json
+
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+def instalar_dependencias():
+    dependencias = ['pandas', 'openpyxl', 'numpy', 'bcrypt']
+    faltando = []
+    for dep in dependencias:
+        try:
+            __import__(dep)
+        except ImportError:
+            faltando.append(dep)
+    if faltando:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        resposta = messagebox.askyesno(
+            "Dependências Necessárias",
+            f"Faltam algumas bibliotecas:\n{', '.join(faltando)}\n\n"
+            "Deseja instalar automaticamente?\n(Isso pode levar alguns minutos)"
+        )
+        if resposta:
+            try:
+                for dep in faltando:
+                    subprocess.check_call([sys.executable, '-m', 'pip', 'install', dep])
+                messagebox.showinfo("Sucesso", "Dependências instaladas!\nO programa será iniciado agora.")
+                root.destroy()
+            except Exception as e:
+                messagebox.showerror("Erro", f"Erro ao instalar:\n{str(e)}\n\npip install pandas openpyxl numpy bcrypt")
+                root.destroy()
+                sys.exit(1)
+        else:
+            root.destroy()
+            sys.exit(0)
+
+instalar_dependencias()
+
+import pandas as pd
+from datetime import time, datetime
+import warnings
+import openpyxl
+from openpyxl.styles import PatternFill, Alignment, Border, Side, Font
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import threading
+import numpy as np
+import bcrypt
+
+warnings.filterwarnings('ignore')
+
+# ── SISTEMA DE SEGURANÇA ───────────────────────────────────────────────────────
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'auth.db')
+SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.session')
+MAX_TENTATIVAS = 5
+BLOQUEIO_MINUTOS = 15
+
+
+class AuthDB:
+    """Gerencia o banco de dados de autenticação SQLite."""
+
+    def __init__(self):
+        self.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        self._criar_tabelas()
+
+    def _criar_tabelas(self):
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                username    TEXT    UNIQUE NOT NULL,
+                nome        TEXT    NOT NULL,
+                senha_hash  TEXT    NOT NULL,
+                role        TEXT    DEFAULT 'user',
+                ativo       INTEGER DEFAULT 1,
+                criado_em   TEXT    NOT NULL,
+                ultimo_login TEXT
+            );
+            CREATE TABLE IF NOT EXISTS tentativas (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                username    TEXT    NOT NULL,
+                ip          TEXT    DEFAULT 'local',
+                sucesso     INTEGER NOT NULL,
+                momento     TEXT    NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessoes (
+                token       TEXT    PRIMARY KEY,
+                username    TEXT    NOT NULL,
+                criado_em   TEXT    NOT NULL,
+                expira_em   TEXT    NOT NULL
+            );
+        """)
+        self.conn.commit()
+
+    def tem_usuarios(self):
+        cur = self.conn.execute("SELECT COUNT(*) FROM usuarios")
+        return cur.fetchone()[0] > 0
+
+    def criar_usuario(self, username, nome, senha, role='user'):
+        senha_hash = bcrypt.hashpw(senha.encode(), bcrypt.gensalt()).decode()
+        try:
+            self.conn.execute(
+                "INSERT INTO usuarios (username, nome, senha_hash, role, criado_em) VALUES (?,?,?,?,?)",
+                (username.lower().strip(), nome.strip(), senha_hash, role,
+                 datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            )
+            self.conn.commit()
+            return True, "Usuário criado com sucesso"
+        except sqlite3.IntegrityError:
+            return False, "Usuário já existe"
+
+    def verificar_bloqueio(self, username):
+        """Verifica se o usuário está bloqueado por excesso de tentativas."""
+        limite = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        from datetime import timedelta
+        inicio = (datetime.now() - timedelta(minutes=BLOQUEIO_MINUTOS)).strftime('%Y-%m-%d %H:%M:%S')
+        cur = self.conn.execute(
+            "SELECT COUNT(*) FROM tentativas WHERE username=? AND sucesso=0 AND momento>?",
+            (username.lower(), inicio)
+        )
+        tentativas = cur.fetchone()[0]
+        return tentativas >= MAX_TENTATIVAS, tentativas
+
+    def registrar_tentativa(self, username, sucesso):
+        self.conn.execute(
+            "INSERT INTO tentativas (username, sucesso, momento) VALUES (?,?,?)",
+            (username.lower(), 1 if sucesso else 0,
+             datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        )
+        self.conn.commit()
+
+    def autenticar(self, username, senha):
+        username = username.lower().strip()
+
+        bloqueado, qtd = self.verificar_bloqueio(username)
+        if bloqueado:
+            return False, f"Conta bloqueada por {BLOQUEIO_MINUTOS} min ({qtd} tentativas)", None
+
+        cur = self.conn.execute(
+            "SELECT senha_hash, nome, role, ativo FROM usuarios WHERE username=?",
+            (username,)
+        )
+        row = cur.fetchone()
+
+        if not row:
+            self.registrar_tentativa(username, False)
+            return False, "Usuário ou senha incorretos", None
+
+        senha_hash, nome, role, ativo = row
+
+        if not ativo:
+            return False, "Conta desativada. Contate o administrador.", None
+
+        if bcrypt.checkpw(senha.encode(), senha_hash.encode()):
+            self.registrar_tentativa(username, True)
+            self.conn.execute(
+                "UPDATE usuarios SET ultimo_login=? WHERE username=?",
+                (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), username)
+            )
+            self.conn.commit()
+            token = secrets.token_hex(32)
+            from datetime import timedelta
+            expira = (datetime.now() + timedelta(hours=8)).strftime('%Y-%m-%d %H:%M:%S')
+            self.conn.execute(
+                "INSERT INTO sessoes (token, username, criado_em, expira_em) VALUES (?,?,?,?)",
+                (token, username, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), expira)
+            )
+            self.conn.commit()
+            return True, f"Bem-vindo, {nome}!", {'username': username, 'nome': nome, 'role': role, 'token': token}
+        else:
+            self.registrar_tentativa(username, False)
+            bloqueado2, qtd2 = self.verificar_bloqueio(username)
+            restantes = MAX_TENTATIVAS - qtd2
+            if bloqueado2:
+                return False, f"Conta bloqueada por {BLOQUEIO_MINUTOS} min. Muitas tentativas.", None
+            return False, f"Usuário ou senha incorretos. Tentativas restantes: {restantes}", None
+
+    def listar_usuarios(self):
+        cur = self.conn.execute(
+            "SELECT username, nome, role, ativo, criado_em, ultimo_login FROM usuarios ORDER BY criado_em"
+        )
+        return cur.fetchall()
+
+    def alterar_senha(self, username, senha_atual, nova_senha):
+        ok, msg, _ = self.autenticar(username, senha_atual)
+        if not ok:
+            return False, "Senha atual incorreta"
+        nova_hash = bcrypt.hashpw(nova_senha.encode(), bcrypt.gensalt()).decode()
+        self.conn.execute("UPDATE usuarios SET senha_hash=? WHERE username=?",
+                          (nova_hash, username.lower()))
+        self.conn.commit()
+        return True, "Senha alterada com sucesso"
+
+    def desativar_usuario(self, username):
+        self.conn.execute("UPDATE usuarios SET ativo=0 WHERE username=?", (username.lower(),))
+        self.conn.commit()
+
+    def log_tentativas(self, username=None, limit=50):
+        if username:
+            cur = self.conn.execute(
+                "SELECT username, sucesso, momento FROM tentativas WHERE username=? ORDER BY momento DESC LIMIT ?",
+                (username.lower(), limit)
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT username, sucesso, momento FROM tentativas ORDER BY momento DESC LIMIT ?",
+                (limit,)
+            )
+        return cur.fetchall()
+
+
+# instância global do banco
+auth_db = AuthDB()
+
+
+# ── TELA DE SETUP (primeiro uso) ──────────────────────────────────────────────
+
+class SetupWindow:
+    """Tela de criação do primeiro usuário admin — campos limpos sem placeholder."""
+
+    def __init__(self, root, on_complete):
+        self.root = root
+        self.on_complete = on_complete
+        self.root.title("Configuração Inicial")
+        self.root.geometry("480x580")
+        self.root.resizable(False, False)
+        self.root.configure(bg=BG_WINDOW)
+        self._center()
+        self._build()
+
+    def _center(self):
+        self.root.update_idletasks()
+        w, h = 480, 580
+        x = (self.root.winfo_screenwidth()  - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _build(self):
+        # ── Header ──
+        hdr = tk.Frame(self.root, bg="#1a3528", height=88)
+        hdr.pack(fill='x')
+        hdr.pack_propagate(False)
+
+        tk.Label(hdr, text="🔐  Primeiro Acesso",
+                 bg="#1a3528", fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 16, "bold")).place(relx=0.5, rely=0.40, anchor='center')
+        tk.Label(hdr, text="Configure o administrador do sistema",
+                 bg="#1a3528", fg="#6aaa88",
+                 font=("Helvetica Neue", 10)).place(relx=0.5, rely=0.72, anchor='center')
+
+        # ── Body ──
+        body = tk.Frame(self.root, bg=BG_WINDOW)
+        body.pack(fill='both', expand=True, padx=40, pady=24)
+
+        # Aviso informativo
+        info = tk.Frame(body, bg="#1e2820")
+        info.pack(fill='x', pady=(0, 20))
+        tk.Label(info,
+                 text="  ℹ  Este é o primeiro acesso. Crie a conta de administrador para continuar.",
+                 bg="#1e2820", fg="#6aaa88",
+                 font=("Helvetica Neue", 10), wraplength=370, justify='left').pack(
+                 anchor='w', padx=10, pady=8)
+
+        # ── Campos (sem placeholder — Entry puro com StringVar) ──
+        self.e_nome  = self._campo(body, "Nome completo",    "Ex: João Silva")
+        self.e_user  = self._campo(body, "Usuário",          "Ex: joao  (mín. 3 caracteres)")
+        self.e_senha = self._campo(body, "Senha",            "Mínimo 6 caracteres", senha=True)
+        self.e_conf  = self._campo(body, "Confirmar senha",  "",                    senha=True)
+
+        # ── Mensagem de feedback ──
+        self.msg_lbl = tk.Label(body, text="", bg=BG_WINDOW, fg=FG_RED,
+                                font=("Helvetica Neue", 10), wraplength=390)
+        self.msg_lbl.pack(pady=(10, 0))
+
+        # ── Botão principal ──
+        btn = MacButton(body, "✓  Criar Administrador e Entrar",
+                        command=self._criar,
+                        bg=BG_BTN, fg="#ffffff",
+                        width=400, height=46, font_size=12)
+        btn.pack(pady=(14, 0))
+
+        # Badge DEV_MODE
+        if DEV_MODE:
+            tk.Label(body, text="⚙  MODO DEV ATIVO",
+                     bg="#2a2010", fg=FG_YELLOW,
+                     font=("Helvetica Neue", 9), padx=8, pady=4).pack(pady=(12, 0))
+
+        # Foco inicial
+        self.e_nome.focus()
+        self.e_nome.bind('<Return>', lambda e: self.e_user.focus())
+        self.e_user.bind('<Return>', lambda e: self.e_senha.focus())
+        self.e_senha.bind('<Return>', lambda e: self.e_conf.focus())
+        self.e_conf.bind('<Return>', lambda e: self._criar())
+
+    def _campo(self, parent, label, hint, senha=False):
+        """Cria label + entry limpo. Hint aparece como label secundário, não dentro do campo."""
+        row = tk.Frame(parent, bg=BG_WINDOW)
+        row.pack(fill='x', pady=(0, 4))
+
+        # Label + hint na mesma linha
+        lbl_row = tk.Frame(row, bg=BG_WINDOW)
+        lbl_row.pack(fill='x')
+        tk.Label(lbl_row, text=label, bg=BG_WINDOW, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 10, "bold")).pack(side='left')
+        if hint:
+            tk.Label(lbl_row, text=f"  —  {hint}", bg=BG_WINDOW, fg=FG_DIM,
+                     font=("Helvetica Neue", 9)).pack(side='left')
+
+        # Entry limpo
+        entry_frame = tk.Frame(row, bg=BG_INPUT, highlightthickness=1,
+                               highlightbackground=BORDER_SUBTLE,
+                               highlightcolor=BORDER_ACTIVE)
+        entry_frame.pack(fill='x', pady=(4, 0))
+
+        entry = tk.Entry(entry_frame, bg=BG_INPUT, fg=FG_PRIMARY,
+                         font=("Helvetica Neue", 12), bd=0,
+                         insertbackground=FG_GREEN,
+                         show='•' if senha else '')
+        entry.pack(fill='x', padx=10, ipady=9)
+
+        # Borda ativa ao focar
+        entry.bind('<FocusIn>',  lambda e: entry_frame.config(highlightbackground=BORDER_ACTIVE))
+        entry.bind('<FocusOut>', lambda e: entry_frame.config(highlightbackground=BORDER_SUBTLE))
+
+        return entry
+
+    def _criar(self):
+        nome  = self.e_nome.get().strip()
+        user  = self.e_user.get().strip()
+        senha = self.e_senha.get()
+        conf  = self.e_conf.get()
+
+        # Validações claras
+        if not nome:
+            self._erro("Preencha o nome completo"); self.e_nome.focus(); return
+        if not user or len(user) < 3:
+            self._erro("Usuário deve ter ao menos 3 caracteres"); self.e_user.focus(); return
+        if ' ' in user:
+            self._erro("Usuário não pode ter espaços"); self.e_user.focus(); return
+        if not senha or len(senha) < 6:
+            self._erro("Senha deve ter ao menos 6 caracteres"); self.e_senha.focus(); return
+        if senha != conf:
+            self._erro("As senhas não coincidem"); self.e_conf.focus(); return
+
+        ok, msg = auth_db.criar_usuario(user, nome, senha, role='admin')
+        if ok:
+            self.msg_lbl.config(text="✓  Administrador criado! Entrando...", fg=FG_GREEN)
+            self.root.after(800, lambda: self.on_complete(
+                {'username': user, 'nome': nome, 'role': 'admin'}))
+        else:
+            self._erro(msg)
+
+    def _erro(self, msg):
+        self.msg_lbl.config(text=f"⚠  {msg}", fg=FG_RED)
+
+
+# ── TELA DE LOGIN ─────────────────────────────────────────────────────────────
+
+class LoginWindow:
+    """Tela de login com proteção contra força bruta."""
+
+    def __init__(self, root, on_success):
+        self.root = root
+        self.on_success = on_success
+        self.root.title("Login — Processador de Refeições")
+        self.root.geometry("420x520")
+        self.root.resizable(False, False)
+        self.root.configure(bg=BG_WINDOW)
+        self._center()
+        self._build()
+
+    def _center(self):
+        self.root.update_idletasks()
+        w, h = 420, 520
+        x = (self.root.winfo_screenwidth()  - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _build(self):
+        # Topo verde escuro
+        hdr = tk.Frame(self.root, bg="#1a3528", height=110)
+        hdr.pack(fill='x')
+        hdr.pack_propagate(False)
+
+        ic = tk.Canvas(hdr, width=52, height=52, bg="#1a3528", highlightthickness=0)
+        ic.place(relx=0.5, rely=0.38, anchor='center')
+        ic.create_oval(0, 0, 52, 52, fill="#2d5a3e", outline="")
+        ic.create_text(26, 27, text="🍽", font=("", 22))
+
+        tk.Label(hdr, text="Processador de Refeições", bg="#1a3528", fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 13, "bold")).place(relx=0.5, rely=0.80, anchor='center')
+
+        body = tk.Frame(self.root, bg=BG_WINDOW)
+        body.pack(fill='both', expand=True, padx=40, pady=32)
+
+        # DEV badge
+        if DEV_MODE:
+            dev_bar = tk.Frame(body, bg="#2a2010")
+            dev_bar.pack(fill='x', pady=(0, 16))
+            tk.Label(dev_bar, text="⚙  MODO DEV — clique em Entrar para pular o login",
+                     bg="#2a2010", fg=FG_YELLOW,
+                     font=("Helvetica Neue", 9)).pack(pady=6)
+
+        # Campo usuário
+        tk.Label(body, text="Usuário", bg=BG_WINDOW, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 10, "bold")).pack(anchor='w', pady=(0, 4))
+        self.var_user = tk.StringVar()
+        self.entry_user = tk.Entry(body, textvariable=self.var_user,
+                                   bg=BG_INPUT, fg=FG_PRIMARY,
+                                   font=("Helvetica Neue", 13), bd=0,
+                                   insertbackground=FG_GREEN)
+        self.entry_user.pack(fill='x', ipady=10)
+        tk.Frame(body, bg=BORDER_SUBTLE, height=1).pack(fill='x')
+
+        # Campo senha
+        tk.Label(body, text="Senha", bg=BG_WINDOW, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 10, "bold")).pack(anchor='w', pady=(18, 4))
+        self.var_senha = tk.StringVar()
+
+        pwd_frame = tk.Frame(body, bg=BG_INPUT)
+        pwd_frame.pack(fill='x')
+        self.entry_pwd = tk.Entry(pwd_frame, textvariable=self.var_senha,
+                                  show='•', bg=BG_INPUT, fg=FG_PRIMARY,
+                                  font=("Helvetica Neue", 13), bd=0,
+                                  insertbackground=FG_GREEN)
+        self.entry_pwd.pack(side='left', fill='both', expand=True, ipady=10)
+
+        # Toggle mostrar senha
+        self._mostrar_senha = False
+        self.eye_btn = tk.Label(pwd_frame, text="👁", bg=BG_INPUT, fg=FG_DIM,
+                                font=("", 13), cursor="hand2")
+        self.eye_btn.pack(side='right', padx=8)
+        self.eye_btn.bind("<Button-1>", self._toggle_senha)
+
+        tk.Frame(body, bg=BORDER_SUBTLE, height=1).pack(fill='x')
+
+        # Mensagem de erro
+        self.msg_lbl = tk.Label(body, text="", bg=BG_WINDOW, fg=FG_RED,
+                                font=("Helvetica Neue", 10), wraplength=340)
+        self.msg_lbl.pack(pady=(12, 0))
+
+        # Botão entrar
+        self.btn_login = MacButton(body, "Entrar",
+                                   command=self._login,
+                                   bg=BG_BTN, fg="#fff",
+                                   width=340, height=46, font_size=13)
+        self.btn_login.pack(pady=(16, 0))
+
+        # Rodapé
+        tk.Label(body, text=f"Máx. {MAX_TENTATIVAS} tentativas · Bloqueio {BLOQUEIO_MINUTOS} min",
+                 bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 9)).pack(side='bottom', pady=(0, 0))
+
+        # Binds Enter
+        self.entry_user.bind('<Return>', lambda e: self.entry_pwd.focus())
+        self.entry_pwd.bind('<Return>',  lambda e: self._login())
+        self.entry_user.focus()
+
+    def _toggle_senha(self, e):
+        self._mostrar_senha = not self._mostrar_senha
+        self.entry_pwd.config(show='' if self._mostrar_senha else '•')
+        self.eye_btn.config(fg=FG_GREEN if self._mostrar_senha else FG_DIM)
+
+    def _login(self):
+        if DEV_MODE:
+            self.on_success({'username': 'dev', 'nome': 'Desenvolvedor', 'role': 'admin'})
+            return
+
+        user  = self.var_user.get().strip()
+        senha = self.var_senha.get()
+
+        if not user or not senha:
+            self.msg_lbl.config(text="⚠  Preencha usuário e senha")
+            return
+
+        self.btn_login.set_state('disabled')
+        self.btn_login.set_text("Verificando...")
+        self.root.update_idletasks()
+
+        ok, msg, dados = auth_db.autenticar(user, senha)
+
+        if ok:
+            self.msg_lbl.config(text="", fg=FG_GREEN)
+            self.on_success(dados)
+        else:
+            self.msg_lbl.config(text=f"⚠  {msg}", fg=FG_RED)
+            self.var_senha.set('')
+            self.entry_pwd.focus()
+            self.btn_login.set_state('normal')
+            self.btn_login.set_text("Entrar")
+
+
+# ── TELA DE GESTÃO DE USUÁRIOS (admin) ───────────────────────────────────────
+
+class GerenciarUsuariosWindow:
+    """Janela de gerenciamento de usuários (apenas admin)."""
+
+    def __init__(self, parent_root, usuario_atual):
+        self.win = tk.Toplevel(parent_root)
+        self.win.title("Gerenciar Usuários")
+        self.win.geometry("680x520")
+        self.win.configure(bg=BG_WINDOW)
+        self.win.resizable(False, False)
+        self.usuario_atual = usuario_atual
+        self._build()
+
+    def _build(self):
+        # Header
+        hdr = tk.Frame(self.win, bg=BG_TITLEBAR, height=48)
+        hdr.pack(fill='x')
+        hdr.pack_propagate(False)
+        tk.Label(hdr, text="👥  Gerenciar Usuários", bg=BG_TITLEBAR, fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 13, "bold")).place(relx=0.5, rely=0.5, anchor='center')
+
+        body = tk.Frame(self.win, bg=BG_WINDOW)
+        body.pack(fill='both', expand=True, padx=24, pady=20)
+
+        # Lista de usuários
+        tk.Label(body, text="USUÁRIOS CADASTRADOS", bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 9, "bold")).pack(anchor='w', pady=(0, 8))
+
+        lista_frame = tk.Frame(body, bg=BG_CARD)
+        lista_frame.pack(fill='x')
+
+        self.lista = tk.Listbox(lista_frame, bg=BG_CARD, fg=FG_PRIMARY,
+                                font=("Menlo", 11), bd=0, height=8,
+                                selectbackground="#1a3528", selectforeground=FG_GREEN,
+                                activestyle='none')
+        self.lista.pack(fill='x', padx=12, pady=8)
+        self._carregar_lista()
+
+        # Separador
+        tk.Frame(body, bg=BORDER_SUBTLE, height=1).pack(fill='x', pady=16)
+
+        # Formulário novo usuário
+        tk.Label(body, text="NOVO USUÁRIO", bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 9, "bold")).pack(anchor='w', pady=(0, 10))
+
+        form = tk.Frame(body, bg=BG_WINDOW)
+        form.pack(fill='x')
+
+        campos = [("Nome", 0), ("Usuário", 1), ("Senha", 2)]
+        self.vars = {}
+        for label, col in campos:
+            f = tk.Frame(form, bg=BG_WINDOW)
+            f.grid(row=0, column=col, padx=(0, 12), sticky='ew')
+            tk.Label(f, text=label, bg=BG_WINDOW, fg=FG_SECONDARY,
+                     font=("Helvetica Neue", 9, "bold")).pack(anchor='w')
+            var = tk.StringVar()
+            show = '•' if label == "Senha" else ''
+            tk.Entry(f, textvariable=var, bg=BG_INPUT, fg=FG_PRIMARY,
+                     font=("Helvetica Neue", 11), bd=0, show=show,
+                     insertbackground=FG_GREEN).pack(fill='x', ipady=7)
+            self.vars[label] = var
+        form.columnconfigure(0, weight=2)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(2, weight=1)
+
+        self.role_var = tk.StringVar(value='user')
+        role_frame = tk.Frame(body, bg=BG_WINDOW)
+        role_frame.pack(anchor='w', pady=(10, 0))
+        tk.Label(role_frame, text="Perfil:", bg=BG_WINDOW, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 10)).pack(side='left')
+        for val, txt in [('user','Usuário'), ('admin','Admin')]:
+            tk.Radiobutton(role_frame, text=txt, variable=self.role_var, value=val,
+                           bg=BG_WINDOW, fg=FG_PRIMARY, selectcolor=BG_CARD,
+                           activebackground=BG_WINDOW, font=("Helvetica Neue", 10)).pack(side='left', padx=8)
+
+        self.msg_lbl = tk.Label(body, text="", bg=BG_WINDOW, fg=FG_RED,
+                                font=("Helvetica Neue", 10))
+        self.msg_lbl.pack(pady=(8, 0))
+
+        btn_row = tk.Frame(body, bg=BG_WINDOW)
+        btn_row.pack(fill='x', pady=(8, 0))
+        MacButton(btn_row, "Adicionar Usuário", command=self._adicionar,
+                  bg=BG_BTN, fg="#fff", width=200, height=38, font_size=11).pack(side='left')
+        MacButton(btn_row, "Desativar Selecionado", command=self._desativar,
+                  bg="#5a2020", fg="#fff", width=200, height=38, font_size=11).pack(side='left', padx=10)
+
+    def _carregar_lista(self):
+        self.lista.delete(0, 'end')
+        for row in auth_db.listar_usuarios():
+            user, nome, role, ativo, criado, ultimo = row
+            status = "✓" if ativo else "✗"
+            ultimo_fmt = ultimo[:16] if ultimo else "nunca"
+            self.lista.insert('end', f"  {status}  {user:<15} {nome:<20} [{role}]   último: {ultimo_fmt}")
+
+    def _adicionar(self):
+        nome  = self.vars["Nome"].get().strip()
+        user  = self.vars["Usuário"].get().strip()
+        senha = self.vars["Senha"].get()
+        role  = self.role_var.get()
+
+        if not nome or not user or not senha:
+            self.msg_lbl.config(text="⚠  Preencha todos os campos", fg=FG_RED); return
+        if len(senha) < 6:
+            self.msg_lbl.config(text="⚠  Senha mínima: 6 caracteres", fg=FG_RED); return
+
+        ok, msg = auth_db.criar_usuario(user, nome, senha, role)
+        if ok:
+            self.msg_lbl.config(text=f"✓  {msg}", fg=FG_GREEN)
+            for v in self.vars.values(): v.set('')
+            self._carregar_lista()
+        else:
+            self.msg_lbl.config(text=f"⚠  {msg}", fg=FG_RED)
+
+    def _desativar(self):
+        sel = self.lista.curselection()
+        if not sel:
+            self.msg_lbl.config(text="⚠  Selecione um usuário", fg=FG_RED); return
+        linha = self.lista.get(sel[0]).strip()
+        username = linha.split()[1]
+        if username == self.usuario_atual['username']:
+            self.msg_lbl.config(text="⚠  Não pode desativar a si mesmo", fg=FG_RED); return
+        auth_db.desativar_usuario(username)
+        self.msg_lbl.config(text=f"✓  {username} desativado", fg=FG_YELLOW)
+        self._carregar_lista()
+
+
+# ── TELA ALTERAR SENHA ────────────────────────────────────────────────────────
+
+class AlterarSenhaWindow:
+    def __init__(self, parent_root, usuario_atual):
+        self.win = tk.Toplevel(parent_root)
+        self.win.title("Alterar Senha")
+        self.win.geometry("380x360")
+        self.win.configure(bg=BG_WINDOW)
+        self.win.resizable(False, False)
+        self.usuario = usuario_atual
+        self._build()
+
+    def _build(self):
+        hdr = tk.Frame(self.win, bg=BG_TITLEBAR, height=46)
+        hdr.pack(fill='x')
+        hdr.pack_propagate(False)
+        tk.Label(hdr, text="🔑  Alterar Senha", bg=BG_TITLEBAR, fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 12, "bold")).place(relx=0.5, rely=0.5, anchor='center')
+
+        body = tk.Frame(self.win, bg=BG_WINDOW)
+        body.pack(fill='both', expand=True, padx=32, pady=24)
+
+        tk.Label(body, text=f"Usuário: {self.usuario['username']}",
+                 bg=BG_WINDOW, fg=FG_SECONDARY, font=("Helvetica Neue", 10)).pack(anchor='w', pady=(0, 16))
+
+        self.v_atual = self._campo(body, "Senha Atual")
+        self.v_nova  = self._campo(body, "Nova Senha")
+        self.v_conf  = self._campo(body, "Confirmar Nova Senha")
+
+        self.msg = tk.Label(body, text="", bg=BG_WINDOW, fg=FG_RED,
+                            font=("Helvetica Neue", 10))
+        self.msg.pack(pady=(8, 0))
+
+        MacButton(body, "Alterar Senha", command=self._alterar,
+                  bg=BG_BTN, fg="#fff", width=316, height=42).pack(pady=(12, 0))
+
+    def _campo(self, parent, label):
+        tk.Label(parent, text=label, bg=BG_WINDOW, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 9, "bold")).pack(anchor='w', pady=(10, 2))
+        var = tk.StringVar()
+        tk.Entry(parent, textvariable=var, show='•', bg=BG_INPUT, fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 12), bd=0, insertbackground=FG_GREEN).pack(fill='x', ipady=8)
+        return var
+
+    def _alterar(self):
+        atual = self.v_atual.get()
+        nova  = self.v_nova.get()
+        conf  = self.v_conf.get()
+        if len(nova) < 6:
+            self.msg.config(text="⚠  Nova senha: mínimo 6 caracteres", fg=FG_RED); return
+        if nova != conf:
+            self.msg.config(text="⚠  As senhas não coincidem", fg=FG_RED); return
+        ok, msg = auth_db.alterar_senha(self.usuario['username'], atual, nova)
+        self.msg.config(text=f"{'✓' if ok else '⚠'}  {msg}", fg=FG_GREEN if ok else FG_RED)
+        if ok:
+            self.win.after(1500, self.win.destroy)
+
+
+def patch_openpyxl():
+    try:
+        from openpyxl.styles.borders import Border
+        original_setattr = Border.__setattr__
+        def new_setattr(self, name, value):
+            if name in ['left', 'right', 'top', 'bottom']:
+                try:
+                    original_setattr(self, name, value)
+                except (TypeError, ValueError):
+                    object.__setattr__(self, name, value)
+            else:
+                original_setattr(self, name, value)
+        Border.__setattr__ = new_setattr
+    except:
+        pass
+
+patch_openpyxl()
+
+# ── PALETA DE CORES ────────────────────────────────────────────────────────────
+BG_WINDOW    = "#16181d"
+BG_TITLEBAR  = "#1e2128"
+BG_CARD      = "#1e2128"
+BG_CARD2     = "#22252e"
+BG_CONSOLE   = "#0f1117"
+BG_INPUT     = "#2a2d38"
+BG_BTN       = "#3d8b5f"
+BG_BTN_HOV   = "#4aa872"
+BG_BTN_DIS   = "#2a3040"
+
+FG_PRIMARY   = "#e8eaf0"
+FG_SECONDARY = "#8b90a0"
+FG_DIM       = "#4a5060"
+FG_GREEN     = "#4ade80"
+FG_GREEN2    = "#3d8b5f"
+FG_BLUE      = "#60a5fa"
+FG_RED       = "#f87171"
+FG_YELLOW    = "#fbbf24"
+FG_PURPLE    = "#a78bfa"
+
+BORDER_SUBTLE  = "#252830"
+BORDER_ACTIVE  = "#3d8b5f"
+ACCENT         = "#4ade80"
+
+
+# ── LÓGICA (idêntica ao original) ─────────────────────────────────────────────
+
+def classificar_refeicao(h):
+    if pd.isna(h) or h == "00:00:00" or h == "":
+        return "SEM REGISTRO"
+    try:
+        if isinstance(h, str):
+            partes = h.split(':')
+            horas = int(partes[0])
+            minutos = int(partes[1]) if len(partes) > 1 else 0
+            t = time(horas, minutos, 0)
+        else:
+            t = h
+    except:
+        return "SEM REGISTRO"
+
+    refeicoes = {
+        "DESJEJUM":                    (time(6, 45),  time(5, 0),   time(8, 30)),
+        "ALMOÇO":                      (time(11, 50), time(10, 0),  time(13, 40)),
+        "LANCHE DA SAÍDA 1 E 2":       (time(16, 30), time(15, 0),  time(18, 0)),
+        "JANTAR":                      (time(19, 55), time(18, 50), time(21, 0)),
+        "LANCHE SAÍDA SEGUNDA TURNO":  (time(1, 30),  time(1, 0),   time(2, 0)),
+    }
+
+    for nome, (centro, inicio, fim) in refeicoes.items():
+        if inicio <= t <= fim:
+            return nome
+
+    def minutos_ate_horario(hora_atual, hora_centro):
+        ma = hora_atual.hour * 60 + hora_atual.minute
+        mc = hora_centro.hour * 60 + hora_centro.minute
+        d = mc - ma
+        if d < -720: d += 1440
+        elif d > 720: d -= 1440
+        return abs(d)
+
+    return min(refeicoes.items(), key=lambda x: minutos_ate_horario(t, x[1][0]))[0]
+
+
+def detectar_alertas(df, nome_empresa):
+    alertas = []
+
+    sem_nome = df[df['Nome'].isna() | (df['Nome'] == '') | (df['Nome'] == 'nan')]
+    for idx, row in sem_nome.iterrows():
+        alertas.append({'Empresa': nome_empresa, 'Tipo': 'SEM NOME',
+                        'Data': row['Data Acesso'], 'Hora': row['Hora Acesso'],
+                        'Nome': 'NÃO IDENTIFICADO', 'Detalhes': 'Registro sem nome'})
+
+    df_valido = df[df['Nome'].notna() & (df['Nome'] != '') & (df['Nome'] != 'nan')].copy()
+
+    for idx, row in df_valido.iterrows():
+        hora = row['Hora Acesso']
+        if hora and hora != "00:00:00":
+            try:
+                h = int(hora.split(':')[0])
+                if h < 1 or (h > 2 and h < 5) or h > 21:
+                    alertas.append({'Empresa': nome_empresa, 'Tipo': 'HORÁRIO ATÍPICO',
+                                    'Data': row['Data Acesso'], 'Hora': hora,
+                                    'Nome': row['Nome'], 'Detalhes': f'Horário fora dos padrões: {hora}'})
+            except:
+                pass
+
+    df_valido['Data_Str'] = pd.to_datetime(df_valido['Data Acesso']).dt.strftime('%Y-%m-%d')
+    duplicatas = df_valido[df_valido.duplicated(subset=['Nome', 'Data_Str', 'TIPO DE REFEICAO'], keep=False)]
+    for nome in duplicatas['Nome'].unique():
+        dup = duplicatas[duplicatas['Nome'] == nome]
+        for (data, ref), grupo in dup.groupby(['Data_Str', 'TIPO DE REFEICAO']):
+            if len(grupo) > 1:
+                alertas.append({'Empresa': nome_empresa, 'Tipo': 'DUPLICATA',
+                                'Data': data, 'Hora': ', '.join(grupo['Hora Acesso'].astype(str).tolist()),
+                                'Nome': nome, 'Detalhes': f'{len(grupo)} registros para {ref}'})
+
+    df_valido = df_valido.sort_values(['Nome', 'Data Acesso', 'Hora Acesso'])
+    for nome in df_valido['Nome'].unique():
+        pessoa_df = df_valido[df_valido['Nome'] == nome].copy()
+        pessoa_df['Datetime'] = pd.to_datetime(
+            pessoa_df['Data Acesso'].astype(str) + ' ' + pessoa_df['Hora Acesso'].astype(str))
+        for i in range(len(pessoa_df) - 1):
+            atual   = pessoa_df.iloc[i]
+            proxima = pessoa_df.iloc[i + 1]
+            try:
+                diff = (proxima['Datetime'] - atual['Datetime']).total_seconds() / 60
+                if 0 < diff < 60:
+                    alertas.append({'Empresa': nome_empresa, 'Tipo': 'INTERVALO CURTO',
+                                    'Data': atual['Data Acesso'],
+                                    'Hora': f"{atual['Hora Acesso']} → {proxima['Hora Acesso']}",
+                                    'Nome': nome, 'Detalhes': f'Intervalo de {int(diff)} min entre refeições'})
+            except:
+                pass
+
+    return pd.DataFrame(alertas) if alertas else pd.DataFrame()
+
+
+def gerar_estatisticas_individuais(df, nome_empresa):
+    df_valido = df[df['Nome'].notna() & (df['Nome'] != '') & (df['Nome'] != 'nan')].copy()
+    if len(df_valido) == 0:
+        return pd.DataFrame()
+    est = df_valido.groupby(['Nome', 'TIPO DE REFEICAO']).size().reset_index(name='Utilizações')
+    piv = est.pivot(index='Nome', columns='TIPO DE REFEICAO', values='Utilizações').fillna(0).astype(int)
+    piv['TOTAL'] = piv.sum(axis=1)
+    piv = piv.sort_values('TOTAL', ascending=False)
+    piv.insert(0, 'Empresa', nome_empresa)
+    return piv
+
+
+def processar_quantitativo(arquivo_entrada, nome_empresa, cb=None):
+    try:
+        if cb: cb(f"Lendo {os.path.basename(arquivo_entrada)}...", 'info')
+        if not os.path.exists(arquivo_entrada):
+            if cb: cb(f"Arquivo não encontrado: {arquivo_entrada}", 'err')
+            return None, None, None
+
+        import zipfile, xml.etree.ElementTree as ET
+        with zipfile.ZipFile(arquivo_entrada, 'r') as zf:
+            xml_data = zf.read('xl/sheet1.xml')
+        root_xml = ET.fromstring(xml_data)
+        ns = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+
+        def cell_val(cell):
+            is_e = cell.find('m:is', ns)
+            if is_e is not None:
+                t = is_e.find('m:t', ns)
+                if t is not None and t.text: return t.text
+            v = cell.find('m:v', ns)
+            if v is not None and v.text: return v.text
+            return ""
+
+        data = []
+        for row in root_xml.findall('.//m:row', ns):
+            data.append([cell_val(c) for c in row.findall('m:c', ns)])
+
+        if not data:
+            if cb: cb("Nenhum dado encontrado", 'err')
+            return None, None, None
+
+        df = pd.DataFrame(data[1:], columns=data[0])
+        if cb: cb(f"{len(df)} registros carregados", 'ok')
+
+        for col in ['Data Acesso', 'Hora Acesso', 'Nome']:
+            if col not in df.columns:
+                if cb: cb(f"Coluna faltante: {col}", 'err')
+                return None, None, None
+
+        if cb: cb(f"Processando {nome_empresa}...", 'info')
+
+        try:
+            df['Data Acesso'] = pd.to_datetime(df['Data Acesso'].astype(float),
+                                               origin='1899-12-30', unit='D')
+        except:
+            pass
+
+        def conv_hora(v):
+            try:
+                if pd.isna(v): return "00:00:00"
+                hd = float(v) * 24
+                h = int(hd); m = int((hd - h) * 60); s = int(((hd - h) * 60 - m) * 60)
+                return f"{h:02d}:{m:02d}:{s:02d}"
+            except:
+                return "00:00:00"
+
+        df['Hora Acesso'] = df['Hora Acesso'].apply(conv_hora)
+        df['Nome'] = df['Nome'].astype(str)
+        df['TIPO DE REFEICAO'] = df['Hora Acesso'].apply(classificar_refeicao)
+
+        if cb: cb("Analisando alertas...", 'info')
+        alertas = detectar_alertas(df, nome_empresa)
+
+        if cb: cb("Calculando estatísticas individuais...", 'info')
+        estatisticas = gerar_estatisticas_individuais(df, nome_empresa)
+
+        pivot = df.pivot_table(index='TIPO DE REFEICAO', columns='Data Acesso',
+                               values='Nome', aggfunc='count', fill_value=0)
+        pivot.columns = pivot.columns.strftime('%d/%m/%Y')
+
+        piv_sem_zero = pivot.copy().astype(float)
+        piv_sem_zero[piv_sem_zero == 0] = np.nan
+        pivot['MÉDIA SEMANAL'] = piv_sem_zero.mean(axis=1).round(0).astype(int)
+
+        ordem = ["DESJEJUM", "ALMOÇO", "LANCHE DA SAÍDA 1 E 2", "JANTAR", "LANCHE SAÍDA SEGUNDA TURNO"]
+        pivot = pivot.reindex([r for r in ordem if r in pivot.index])
+
+        if cb: cb(f"{nome_empresa} processado com sucesso", 'ok')
+        return pivot, alertas, estatisticas
+
+    except Exception as e:
+        if cb: cb(f"Erro: {str(e)[:80]}", 'err')
+        return None, None, None
+
+
+def gerar_consolidado_formatado(piv_pos, piv_bor, al_pos, al_bor, st_pos, st_bor, cb=None):
+    try:
+        if cb: cb("Gerando arquivo consolidado...", 'info')
+        from openpyxl import Workbook
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        caminho = f'CONSOLIDADO_REFEICOES_{ts}.xlsx'
+        if cb: cb(f"Criando: {caminho}", 'info')
+
+        wb = Workbook()
+        wb.remove(wb.active)
+
+        h_fill  = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
+        e_fill  = PatternFill(start_color="D0CECE", end_color="D0CECE", fill_type="solid")
+        al_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+        tq_fill = PatternFill(start_color="D0CECE", end_color="D0CECE", fill_type="solid")
+        pq_fill = PatternFill(start_color="92D050", end_color="92D050", fill_type="solid")
+        lq_fill = PatternFill(start_color="DCE6F1", end_color="DCE6F1", fill_type="solid")
+
+        thin = Border(left=Side(style='thin'), right=Side(style='thin'),
+                      top=Side(style='thin'),  bottom=Side(style='thin'))
+        ca = Alignment(horizontal='center', vertical='center', wrap_text=False)
+        la = Alignment(horizontal='left')
+
+        def escrever_tabela(ws, pivot, empresa, li=1):
+            ws.merge_cells(f'A{li}:' + chr(65 + len(pivot.columns)) + f'{li}')
+            c = ws[f'A{li}']; c.value = empresa; c.fill = e_fill
+            c.alignment = ca; c.font = Font(bold=True, size=14)
+            ws[f'A{li+1}'].value = 'TIPO DE REFEICAO'
+            ws[f'A{li+1}'].fill = h_fill; ws[f'A{li+1}'].alignment = ca
+            ws[f'A{li+1}'].border = thin; ws[f'A{li+1}'].font = Font(bold=True, size=12)
+            for i, col in enumerate(pivot.columns):
+                cell = ws[f'{chr(66+i)}{li+1}']
+                cell.value = str(col); cell.fill = h_fill
+                cell.alignment = ca; cell.border = thin; cell.font = Font(bold=True, size=12)
+            for r, (idx, row) in enumerate(pivot.iterrows()):
+                ci = ws[f'A{li+2+r}']; ci.value = idx; ci.border = thin; ci.alignment = la
+                for i, val in enumerate(row):
+                    cell = ws[f'{chr(66+i)}{li+2+r}']
+                    try:
+                        cell.value = int(val); cell.number_format = '0'
+                    except:
+                        cell.value = val
+                    cell.border = thin; cell.alignment = ca
+            return li + len(pivot) + 4
+
+        if cb: cb("Criando aba QUANTITATIVO...", 'info')
+        ws_q = wb.create_sheet('QUANTITATIVO', 0)
+        mapa = {"DESJEJUM": "Desjejum", "ALMOÇO": "Almoço",
+                "LANCHE DA SAÍDA 1 E 2": "Lanche", "JANTAR": "Jantar",
+                "LANCHE SAÍDA SEGUNDA TURNO": "Lanche Noturno"}
+        datas = [c for c in list(piv_pos.columns) + list(piv_bor.columns) if c != 'MÉDIA SEMANAL']
+        periodo = f"{min(datas)} a {max(datas)}"
+
+        def escrever_bloco_q(ws, pivot, empresa, li):
+            ws.merge_cells(f'A{li}:B{li}')
+            c = ws[f'A{li}']; c.value = empresa; c.fill = tq_fill
+            c.alignment = ca; c.font = Font(bold=True, size=12); c.border = thin
+            ws.merge_cells(f'A{li+1}:B{li+1}')
+            c = ws[f'A{li+1}']; c.value = periodo; c.fill = pq_fill
+            c.alignment = ca; c.font = Font(bold=True, size=11); c.border = thin
+            for col_l, texto in [('A', empresa), ('B', 'Envio')]:
+                c = ws[f'{col_l}{li+2}']; c.value = texto; c.fill = pq_fill
+                c.alignment = ca; c.font = Font(bold=True, size=11); c.border = thin
+            for i, (chave, label) in enumerate(mapa.items()):
+                linha = li + 3 + i
+                media = int(pivot.loc[chave, 'MÉDIA SEMANAL']) if chave in pivot.index else 0
+                c = ws[f'A{linha}']; c.value = label; c.fill = lq_fill
+                c.alignment = la; c.font = Font(size=11); c.border = thin
+                c = ws[f'B{linha}']; c.value = media; c.number_format = '0'
+                c.alignment = ca; c.font = Font(size=11); c.border = thin
+            return li + 3 + len(mapa) + 2
+
+        ws_q['A1'].value = 'Bom dia!'; ws_q['A1'].font = Font(size=11)
+        ws_q['A3'].value = 'Segue HC Atualizado das Empresas Positivo e Boreo.'
+        ws_q['A3'].font = Font(size=11)
+        prox = escrever_bloco_q(ws_q, piv_pos, 'Positivo', 5)
+        escrever_bloco_q(ws_q, piv_bor, 'Boreo', prox)
+        ws_q.column_dimensions['A'].width = 25
+        ws_q.column_dimensions['B'].width = 12
+
+        if cb: cb("Criando aba ALERTAS...", 'info')
+        ws_al = wb.create_sheet('ALERTAS', 1)
+        al_all = pd.concat([al_pos, al_bor], ignore_index=True)
+        if len(al_all) > 0:
+            headers = ['Empresa', 'Tipo', 'Data', 'Hora', 'Nome', 'Detalhes']
+            for ci, h in enumerate(headers):
+                cell = ws_al.cell(row=1, column=ci+1)
+                cell.value = h; cell.fill = al_fill
+                cell.font = Font(bold=True, size=11); cell.alignment = ca; cell.border = thin
+            for ri, rd in enumerate(al_all.values, start=2):
+                for ci, v in enumerate(rd, start=1):
+                    cell = ws_al.cell(row=ri, column=ci)
+                    cell.value = str(v); cell.border = thin
+                    cell.alignment = la if ci in [1, 5, 6] else ca
+            for w, wd in [('A',12),('B',18),('C',12),('D',15),('E',30),('F',50)]:
+                ws_al.column_dimensions[w].width = wd
+            ws_al.insert_rows(1, 2)
+            ws_al['A1'] = f"TOTAL DE ALERTAS: {len(al_all)}"
+            ws_al['A1'].font = Font(bold=True, size=13, color="C00000")
+            ws_al['A2'] = f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
+            ws_al['A2'].font = Font(size=10)
+        else:
+            ws_al['A1'] = "✅ Nenhum alerta encontrado!"
+            ws_al['A1'].font = Font(bold=True, size=14, color="00B050")
+
+        if cb: cb("Criando aba FREQUÊNCIA INDIVIDUAL...", 'info')
+        ws_fr = wb.create_sheet('FREQUÊNCIA INDIVIDUAL', 2)
+        st_all = pd.concat([st_pos, st_bor], ignore_index=False).reset_index()
+        if len(st_all) > 0:
+            for ci, h in enumerate(st_all.columns):
+                cell = ws_fr.cell(row=1, column=ci+1)
+                cell.value = h; cell.fill = h_fill
+                cell.font = Font(bold=True, size=11); cell.alignment = ca; cell.border = thin
+            for ri, rd in enumerate(st_all.values, start=2):
+                for ci, v in enumerate(rd, start=1):
+                    cell = ws_fr.cell(row=ri, column=ci)
+                    try:
+                        cell.value = int(v); cell.number_format = '0'
+                    except:
+                        cell.value = str(v)
+                    cell.border = thin
+                    cell.alignment = la if ci == 2 else ca
+            ws_fr.column_dimensions['A'].width = 12
+            ws_fr.column_dimensions['B'].width = 35
+            for col in range(3, len(st_all.columns) + 1):
+                ws_fr.column_dimensions[chr(64 + col)].width = 15
+
+        if cb: cb("Criando aba CONSOLIDADO...", 'info')
+        ws_c = wb.create_sheet('CONSOLIDADO', 3)
+        prox = escrever_tabela(ws_c, piv_pos, 'POSITIVO', 1)
+        escrever_tabela(ws_c, piv_bor, 'BOREO', prox)
+        ws_c.column_dimensions['A'].width = 30
+        for i in range(len(piv_pos.columns)):
+            ws_c.column_dimensions[chr(66 + i)].width = 15
+
+        if cb: cb("Criando aba POSITIVO...", 'info')
+        ws_p = wb.create_sheet('POSITIVO', 4)
+        escrever_tabela(ws_p, piv_pos, 'POSITIVO', 1)
+        ws_p.column_dimensions['A'].width = 30
+        for i in range(len(piv_pos.columns)):
+            ws_p.column_dimensions[chr(66 + i)].width = 15
+
+        if cb: cb("Criando aba BOREO...", 'info')
+        ws_b = wb.create_sheet('BOREO', 5)
+        escrever_tabela(ws_b, piv_bor, 'BOREO', 1)
+        ws_b.column_dimensions['A'].width = 30
+        for i in range(len(piv_bor.columns)):
+            ws_b.column_dimensions[chr(66 + i)].width = 15
+
+        wb.save(caminho)
+        if cb: cb(f"Arquivo salvo: {caminho}", 'ok')
+        return caminho
+
+    except Exception as e:
+        if cb: cb(f"Erro ao gerar: {str(e)[:80]}", 'err')
+        import traceback; traceback.print_exc()
+        return None
+
+
+# ── COMPONENTES DE UI ──────────────────────────────────────────────────────────
+
+class MacButton(tk.Canvas):
+    """Botão com cantos arredondados, ícone e hover suave."""
+    def __init__(self, parent, text, command, bg=BG_BTN, fg="#ffffff",
+                 width=400, height=44, radius=10, font_size=12,
+                 disabled_bg=BG_BTN_DIS, **kw):
+        super().__init__(parent, width=width, height=height,
+                         bg=BG_WINDOW, highlightthickness=0, **kw)
+        self.command   = command
+        self.bg        = bg
+        self.bg_hover  = BG_BTN_HOV if bg == BG_BTN else "#3a3e4e"
+        self.bg_dis    = disabled_bg
+        self.fg        = fg
+        self.radius    = radius
+        self.text      = text
+        self.font_size = font_size
+        self._enabled  = True
+        self._draw(self.bg)
+        self.bind("<Enter>",          self._hover_on)
+        self.bind("<Leave>",          self._hover_off)
+        self.bind("<Button-1>",       self._click)
+        self.bind("<ButtonRelease-1>",self._release)
+
+    def _rounded_rect(self, x1, y1, x2, y2, r, **kw):
+        self.create_arc(x1,     y1,     x1+2*r, y1+2*r, start=90,  extent=90, style='pieslice', **kw)
+        self.create_arc(x2-2*r, y1,     x2,     y1+2*r, start=0,   extent=90, style='pieslice', **kw)
+        self.create_arc(x1,     y2-2*r, x1+2*r, y2,     start=180, extent=90, style='pieslice', **kw)
+        self.create_arc(x2-2*r, y2-2*r, x2,     y2,     start=270, extent=90, style='pieslice', **kw)
+        self.create_rectangle(x1+r, y1,   x2-r, y2,   **kw)
+        self.create_rectangle(x1,   y1+r, x2,   y2-r, **kw)
+
+    def _draw(self, color):
+        self.delete("all")
+        w = int(self["width"]); h = int(self["height"])
+        fg = self.fg if self._enabled else FG_DIM
+        self._rounded_rect(0, 0, w, h, self.radius, fill=color, outline=color)
+        self.create_text(w//2, h//2, text=self.text, fill=fg,
+                         font=("Helvetica Neue", self.font_size, "bold"))
+
+    def _hover_on(self, e):
+        if self._enabled: self._draw(self.bg_hover)
+    def _hover_off(self, e):
+        if self._enabled: self._draw(self.bg)
+    def _click(self, e):
+        if self._enabled: self._draw(self.bg_hover)
+    def _release(self, e):
+        if not self._enabled: return
+        self._draw(self.bg)
+        if self.command: self.command()
+
+    def set_text(self, text):
+        self.text = text; self._draw(self.bg if self._enabled else self.bg_dis)
+
+    def set_state(self, state):
+        if state == 'disabled':
+            self._enabled = False
+            self._draw(self.bg_dis)
+            self.unbind("<Button-1>"); self.unbind("<Enter>"); self.unbind("<Leave>")
+        else:
+            self._enabled = True
+            self._draw(self.bg)
+            self.bind("<Enter>",          self._hover_on)
+            self.bind("<Leave>",          self._hover_off)
+            self.bind("<Button-1>",       self._click)
+            self.bind("<ButtonRelease-1>",self._release)
+
+
+class AnimatedProgressBar(tk.Canvas):
+    """Barra de progresso com indicador de porcentagem e animação."""
+    def __init__(self, parent, width=660, height=6, **kw):
+        super().__init__(parent, width=width, height=height,
+                         bg=BG_WINDOW, highlightthickness=0, **kw)
+        self._pct   = 0
+        self._width = width
+        self._height = height
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w = self._width; h = self._height
+        r = h // 2
+        # Track (fundo)
+        self.create_rectangle(r, 0, w-r, h, fill=BG_CARD2, outline=BG_CARD2)
+        self.create_oval(0, 0, h, h, fill=BG_CARD2, outline=BG_CARD2)
+        self.create_oval(w-h, 0, w, h, fill=BG_CARD2, outline=BG_CARD2)
+        # Fill
+        fill_w = int((w - h) * self._pct / 100) + h
+        if fill_w > h:
+            self.create_rectangle(r, 0, fill_w-r, h, fill=ACCENT, outline=ACCENT)
+            self.create_oval(0, 0, h, h, fill=ACCENT, outline=ACCENT)
+            self.create_oval(fill_w-h, 0, fill_w, h, fill=ACCENT, outline=ACCENT)
+
+    def set_progress(self, pct):
+        self._pct = max(0, min(100, pct))
+        self._draw()
+
+
+class StatusChip(tk.Frame):
+    """Badge colorido de status."""
+    def __init__(self, parent, text="Vazio", **kw):
+        super().__init__(parent, bg=BG_CARD, **kw)
+        self._lbl = tk.Label(self, text=text, bg="#252830", fg=FG_DIM,
+                             font=("Helvetica Neue", 9, "bold"),
+                             padx=10, pady=3)
+        self._lbl.pack()
+
+    def set_ok(self, text="Pronto"):
+        self._lbl.config(text=text, bg="#1a3528", fg=FG_GREEN)
+
+    def set_empty(self, text="Vazio"):
+        self._lbl.config(text=text, bg="#252830", fg=FG_DIM)
+
+    def set_error(self, text="Erro"):
+        self._lbl.config(text=text, bg="#3a1a1a", fg=FG_RED)
+
+
+# ── APP PRINCIPAL ──────────────────────────────────────────────────────────────
+
+class ProcessadorApp:
+    def __init__(self, root, usuario=None):
+        self.root = root
+        self.usuario = usuario
+        self.root.title("Processador de Refeições")
+        self.root.geometry("760x800")
+        self.root.minsize(700, 720)
+        self.root.configure(bg=BG_WINDOW)
+        self.root.resizable(True, True)
+
+        self.arq_boreo    = tk.StringVar()
+        self.arq_positivo = tk.StringVar()
+        self._build()
+
+    # ── CONSTRUÇÃO DA INTERFACE ────────────────────────────────────────────────
+
+    def _build(self):
+        self._build_titlebar()
+        self._build_body()
+
+    def _build_titlebar(self):
+        tb = tk.Frame(self.root, bg=BG_TITLEBAR, height=46)
+        tb.pack(fill='x', side='top')
+        tb.pack_propagate(False)
+
+        div = tk.Frame(self.root, bg=BORDER_SUBTLE, height=1)
+        div.pack(fill='x', side='top')
+
+        # Dots macOS
+        dot_frame = tk.Frame(tb, bg=BG_TITLEBAR)
+        dot_frame.place(x=16, rely=0.5, anchor='w')
+        dots = [("#ff5f57", "#c0392b"), ("#febc2e", "#d68910"), ("#28c840", "#1e8449")]
+        for i, (color, _) in enumerate(dots):
+            c = tk.Canvas(dot_frame, width=13, height=13,
+                          bg=BG_TITLEBAR, highlightthickness=0)
+            c.pack(side='left', padx=3)
+            c.create_oval(1, 1, 12, 12, fill=color, outline="")
+
+        # Título centralizado
+        tk.Label(tb, text="Processador de Refeições",
+                 bg=BG_TITLEBAR, fg=FG_SECONDARY,
+                 font=("Helvetica Neue", 12)).place(relx=0.5, rely=0.5, anchor='center')
+
+        # Badge DEV_MODE
+        if DEV_MODE:
+            tk.Label(tb, text="⚙ DEV", bg="#2a2010", fg=FG_YELLOW,
+                     font=("Helvetica Neue", 9, "bold"),
+                     padx=6, pady=2).place(relx=0.72, rely=0.5, anchor='w')
+
+        # Menu do usuário logado (lado direito)
+        user_frame = tk.Frame(tb, bg=BG_TITLEBAR, cursor="hand2")
+        user_frame.place(relx=0.97, rely=0.5, anchor='e')
+
+        nome_curto = self.usuario['nome'].split()[0] if self.usuario else "Dev"
+        role_icon  = "👑" if (self.usuario or {}).get('role') == 'admin' else "👤"
+
+        self.user_lbl = tk.Label(user_frame,
+                                  text=f"{role_icon} {nome_curto}  ▾",
+                                  bg=BG_TITLEBAR, fg=FG_SECONDARY,
+                                  font=("Helvetica Neue", 10), cursor="hand2")
+        self.user_lbl.pack()
+        self.user_lbl.bind("<Button-1>", self._show_user_menu)
+        user_frame.bind("<Button-1>", self._show_user_menu)
+
+        # Versão
+        tk.Label(tb, text="v2.0", bg=BG_TITLEBAR, fg=FG_DIM,
+                 font=("Helvetica Neue", 9)).place(x=70, rely=0.5, anchor='w')
+
+    def _show_user_menu(self, event=None):
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY,
+                       activebackground="#1a3528", activeforeground=FG_GREEN,
+                       font=("Helvetica Neue", 11), bd=0,
+                       relief='flat')
+
+        nome = (self.usuario or {}).get('nome', 'Desenvolvedor')
+        role = (self.usuario or {}).get('role', 'dev')
+        menu.add_command(label=f"  {nome}  ({role})", state='disabled')
+        menu.add_separator()
+        menu.add_command(label="  🔑  Alterar Senha",
+                         command=self._abrir_alterar_senha)
+        if role == 'admin':
+            menu.add_command(label="  👥  Gerenciar Usuários",
+                             command=self._abrir_gerenciar_usuarios)
+        menu.add_separator()
+        menu.add_command(label="  🚪  Sair (Logout)",
+                         command=self._logout)
+
+        try:
+            x = self.user_lbl.winfo_rootx()
+            y = self.user_lbl.winfo_rooty() + self.user_lbl.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _abrir_alterar_senha(self):
+        if not self.usuario:
+            messagebox.showinfo("Modo Dev", "Alterar senha não disponível no modo dev.")
+            return
+        AlterarSenhaWindow(self.root, self.usuario)
+
+    def _abrir_gerenciar_usuarios(self):
+        if not self.usuario:
+            messagebox.showinfo("Modo Dev", "Gerenciar usuários não disponível no modo dev.")
+            return
+        GerenciarUsuariosWindow(self.root, self.usuario)
+
+    def _logout(self):
+        if messagebox.askyesno("Logout", "Deseja sair do sistema?"):
+            self.root.destroy()
+            main()
+
+    def _build_body(self):
+        # Scroll externo
+        outer = tk.Frame(self.root, bg=BG_WINDOW)
+        outer.pack(fill='both', expand=True)
+
+        content = tk.Frame(outer, bg=BG_WINDOW)
+        content.pack(fill='both', expand=True, padx=30, pady=28)
+
+        self._build_header(content)
+        self._build_separator(content, pady=0)
+        self._build_files_section(content)
+        self._build_separator(content)
+        self._build_action_section(content)
+        self._build_progress_section(content)
+        self._build_console_section(content)
+
+    def _build_header(self, parent):
+        f = tk.Frame(parent, bg=BG_WINDOW)
+        f.pack(fill='x', pady=(0, 24))
+
+        # Ícone quadrado com cantos arredondados
+        ic = tk.Canvas(f, width=52, height=52, bg=BG_WINDOW, highlightthickness=0)
+        ic.pack(side='left', anchor='center')
+        r = 10
+        x1, y1, x2, y2 = 2, 2, 50, 50
+        ic.create_arc(x1,      y1,      x1+2*r, y1+2*r, start=90,  extent=90, style='pieslice', fill="#1a3528", outline="#1a3528")
+        ic.create_arc(x2-2*r, y1,      x2,     y1+2*r, start=0,   extent=90, style='pieslice', fill="#1a3528", outline="#1a3528")
+        ic.create_arc(x1,      y2-2*r, x1+2*r, y2,     start=180, extent=90, style='pieslice', fill="#1a3528", outline="#1a3528")
+        ic.create_arc(x2-2*r, y2-2*r, x2,     y2,     start=270, extent=90, style='pieslice', fill="#1a3528", outline="#1a3528")
+        ic.create_rectangle(x1+r, y1,   x2-r, y2,   fill="#1a3528", outline="#1a3528")
+        ic.create_rectangle(x1,   y1+r, x2,   y2-r, fill="#1a3528", outline="#1a3528")
+        # Borda sutil
+        ic.create_arc(x1,      y1,      x1+2*r, y1+2*r, start=90,  extent=90, style='arc', outline="#2d5a3e", width=1)
+        ic.create_arc(x2-2*r, y1,      x2,     y1+2*r, start=0,   extent=90, style='arc', outline="#2d5a3e", width=1)
+        ic.create_arc(x1,      y2-2*r, x1+2*r, y2,     start=180, extent=90, style='arc', outline="#2d5a3e", width=1)
+        ic.create_arc(x2-2*r, y2-2*r, x2,     y2,     start=270, extent=90, style='arc', outline="#2d5a3e", width=1)
+        ic.create_text(26, 27, text="🍽", font=("", 22))
+
+        # Textos à direita do ícone
+        right = tk.Frame(f, bg=BG_WINDOW)
+        right.pack(side='left', padx=16, anchor='center')
+
+        tk.Label(right, text="Quantitativo de Refeições",
+                 bg=BG_WINDOW, fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 17, "bold")).pack(anchor='w')
+
+        sub = tk.Frame(right, bg=BG_WINDOW)
+        sub.pack(anchor='w', pady=(5, 0))
+
+        tk.Label(sub, text="Boreo", bg=BG_WINDOW, fg=FG_GREEN,
+                 font=("Helvetica Neue", 10, "bold")).pack(side='left')
+        tk.Label(sub, text="  ·  ", bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 10)).pack(side='left')
+        tk.Label(sub, text="Positivo", bg=BG_WINDOW, fg=FG_GREEN,
+                 font=("Helvetica Neue", 10, "bold")).pack(side='left')
+        tk.Label(sub, text="    —    Consolidador de relatórios", bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 10)).pack(side='left')
+
+    def _build_separator(self, parent, pady=16):
+        f = tk.Frame(parent, bg=BORDER_SUBTLE, height=1)
+        f.pack(fill='x', pady=pady)
+
+    def _build_section_label(self, parent, text, pady=(0, 10)):
+        tk.Label(parent, text=text, bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 9, "bold")).pack(anchor='w', pady=pady)
+
+    def _build_files_section(self, parent):
+        self._build_section_label(parent, "ARQUIVOS DE ENTRADA", pady=(16, 10))
+
+        self.card_boreo    = self._build_file_card(parent, "Boreo",    "B", "#1a3560", self.arq_boreo,    'boreo')
+        self.card_positivo = self._build_file_card(parent, "Positivo", "P", "#1a4530", self.arq_positivo, 'positivo')
+
+    def _build_file_card(self, parent, label, initial, icon_bg, var, key):
+        card = tk.Frame(parent, bg=BG_CARD, height=68)
+        card.pack(fill='x', pady=4)
+        card.pack_propagate(False)
+
+        # Borda esquerda colorida (accent)
+        accent_bar = tk.Frame(card, bg=BORDER_SUBTLE, width=3)
+        accent_bar.pack(side='left', fill='y')
+
+        # Ícone com letra
+        ic_frame = tk.Frame(card, bg=icon_bg, width=48)
+        ic_frame.pack(side='left', fill='y')
+        ic_frame.pack_propagate(False)
+        tk.Label(ic_frame, text=initial, bg=icon_bg, fg="#ffffff",
+                 font=("Helvetica Neue", 16, "bold")).place(relx=0.5, rely=0.5, anchor='center')
+
+        # Informação central
+        mid = tk.Frame(card, bg=BG_CARD)
+        mid.pack(side='left', fill='both', expand=True, padx=16)
+
+        tk.Label(mid, text=label, bg=BG_CARD, fg=FG_PRIMARY,
+                 font=("Helvetica Neue", 12, "bold")).pack(anchor='w', pady=(12, 0))
+
+        hint = tk.Label(mid, text="Nenhum arquivo selecionado",
+                        bg=BG_CARD, fg=FG_DIM,
+                        font=("Helvetica Neue", 10))
+        hint.pack(anchor='w', pady=(2, 0))
+
+        # Lado direito: badge + botão
+        right = tk.Frame(card, bg=BG_CARD)
+        right.pack(side='right', padx=14)
+
+        chip = StatusChip(right)
+        chip.pack(pady=(10, 4))
+
+        btn = tk.Button(right, text="Selecionar", bg=BG_INPUT, fg=FG_SECONDARY,
+                        font=("Helvetica Neue", 10), bd=0, padx=10, pady=4,
+                        activebackground="#353a4a", activeforeground=FG_PRIMARY,
+                        cursor="hand2",
+                        command=lambda: self._selecionar(key, var, hint, chip, accent_bar))
+        btn.pack()
+
+        setattr(self, f'hint_{key}',  hint)
+        setattr(self, f'chip_{key}',  chip)
+        setattr(self, f'acbar_{key}', accent_bar)
+
+        return card
+
+    def _build_action_section(self, parent):
+        f = tk.Frame(parent, bg=BG_WINDOW)
+        f.pack(fill='x', pady=(20, 8))
+
+        self.btn_proc = MacButton(
+            f,
+            text="▶   Processar e Gerar Relatório",
+            command=self._processar,
+            bg=BG_BTN, fg="#ffffff",
+            width=700, height=46,
+            radius=10, font_size=13
+        )
+        self.btn_proc.pack()
+        self.btn_proc.set_state('disabled')
+
+        self.action_hint = tk.Label(
+            f, text="Selecione os dois arquivos para habilitar o processamento",
+            bg=BG_WINDOW, fg=FG_DIM, font=("Helvetica Neue", 10)
+        )
+        self.action_hint.pack(pady=(6, 0))
+
+    def _build_progress_section(self, parent):
+        pf = tk.Frame(parent, bg=BG_WINDOW)
+        pf.pack(fill='x', pady=(8, 4))
+
+        # Linha com label + percentual
+        row = tk.Frame(pf, bg=BG_WINDOW)
+        row.pack(fill='x', pady=(0, 6))
+
+        self.prog_label = tk.Label(row, text="Progresso", bg=BG_WINDOW,
+                                   fg=FG_DIM, font=("Helvetica Neue", 9, "bold"))
+        self.prog_label.pack(side='left')
+
+        self.prog_pct_lbl = tk.Label(row, text="", bg=BG_WINDOW,
+                                     fg=FG_GREEN, font=("Helvetica Neue", 9, "bold"))
+        self.prog_pct_lbl.pack(side='right')
+
+        self.progress = AnimatedProgressBar(pf, width=700, height=6)
+        self.progress.pack(fill='x')
+
+    def _build_console_section(self, parent):
+        # Header
+        hdr = tk.Frame(parent, bg=BG_WINDOW)
+        hdr.pack(fill='x', pady=(18, 6))
+
+        tk.Label(hdr, text="LOG DE EXECUÇÃO", bg=BG_WINDOW, fg=FG_DIM,
+                 font=("Helvetica Neue", 9, "bold")).pack(side='left')
+
+        self.status_lbl = tk.Label(hdr, text="● Aguardando", bg=BG_WINDOW,
+                                   fg=FG_DIM, font=("Helvetica Neue", 9))
+        self.status_lbl.pack(side='right')
+
+        # Container do console
+        con_outer = tk.Frame(parent, bg=BG_CONSOLE,
+                             highlightbackground="#252830", highlightthickness=1)
+        con_outer.pack(fill='both', expand=True)
+
+        # Linha superior decorativa
+        top_bar = tk.Frame(con_outer, bg="#1a1d24", height=28)
+        top_bar.pack(fill='x')
+        top_bar.pack_propagate(False)
+        tk.Label(top_bar, text="console", bg="#1a1d24", fg=FG_DIM,
+                 font=("Menlo", 9)).pack(side='left', padx=12, pady=6)
+
+        # Texto
+        txt_frame = tk.Frame(con_outer, bg=BG_CONSOLE)
+        txt_frame.pack(fill='both', expand=True)
+
+        sb = tk.Scrollbar(txt_frame, bg=BG_CONSOLE, troughcolor=BG_CONSOLE, bd=0, width=7)
+        sb.pack(side='right', fill='y')
+
+        self.console = tk.Text(
+            txt_frame, bg=BG_CONSOLE, fg=FG_SECONDARY,
+            font=("Menlo", 10), bd=0, padx=16, pady=12,
+            wrap='word', state='disabled',
+            yscrollcommand=sb.set,
+            insertbackground=FG_GREEN,
+            selectbackground="#2a2d38",
+            spacing1=2, spacing3=2
+        )
+        self.console.pack(side='left', fill='both', expand=True)
+        sb.config(command=self.console.yview)
+
+        # Tags de cor
+        self.console.tag_config('ok',   foreground=FG_GREEN)
+        self.console.tag_config('err',  foreground=FG_RED)
+        self.console.tag_config('info', foreground=FG_BLUE)
+        self.console.tag_config('dim',  foreground=FG_DIM)
+        self.console.tag_config('warn', foreground=FG_YELLOW)
+        self.console.tag_config('head', foreground=FG_PURPLE)
+
+        self._log("Sistema iniciado — aguardando seleção de arquivos", 'dim')
+
+    # ── AÇÕES ──────────────────────────────────────────────────────────────────
+
+    def _selecionar(self, key, var, hint_lbl, chip, accent_bar):
+        arquivo = filedialog.askopenfilename(
+            title=f"Selecionar arquivo {key.upper()}",
+            filetypes=[("Excel", "*.xlsx"), ("Todos", "*.*")])
+        if arquivo:
+            var.set(arquivo)
+            nome = os.path.basename(arquivo)
+            hint_lbl.config(text=nome, fg=FG_SECONDARY)
+            chip.set_ok("✓ Pronto")
+            accent_bar.config(bg=BORDER_ACTIVE)
+            self._log(f"Arquivo selecionado · {key.capitalize()}: {nome}", 'info')
+            self._check_ready()
+
+    def _check_ready(self):
+        if self.arq_boreo.get() and self.arq_positivo.get():
+            self.btn_proc.set_state('normal')
+            self.action_hint.config(text="Clique em Processar para gerar o relatório consolidado",
+                                    fg=FG_GREEN2)
+
+    def _log(self, msg, tag='dim'):
+        self.console.configure(state='normal')
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.console.insert('end', f"  {ts}  ", 'dim')
+        self.console.insert('end', msg + "\n", tag)
+        self.console.see('end')
+        self.console.configure(state='disabled')
+        self.root.update_idletasks()
+
+    def _set_progress(self, pct):
+        self.progress.set_progress(pct)
+        if pct > 0:
+            self.prog_pct_lbl.config(text=f"{int(pct)}%")
+        else:
+            self.prog_pct_lbl.config(text="")
+        self.root.update_idletasks()
+
+    def _set_status(self, text, color=FG_DIM):
+        self.status_lbl.config(text=f"● {text}", fg=color)
+
+    def _processar(self):
+        if not self.arq_boreo.get() or not self.arq_positivo.get():
+            messagebox.showerror("Erro", "Selecione ambos os arquivos.")
+            return
+        self.console.configure(state='normal')
+        self.console.delete('1.0', 'end')
+        self.console.configure(state='disabled')
+        self.btn_proc.set_state('disabled')
+        self._set_progress(0)
+        self._set_status("Executando...", FG_YELLOW)
+        t = threading.Thread(target=self._executar)
+        t.daemon = True
+        t.start()
+
+    def _executar(self):
+        try:
+            self._log("─" * 50, 'dim')
+            self._log("INICIANDO PROCESSAMENTO", 'head')
+            self._log("─" * 50, 'dim')
+            self._set_progress(5)
+
+            piv_bor, al_bor, st_bor = processar_quantitativo(
+                self.arq_boreo.get(), 'Boreo', lambda m, t='dim': self._log(m, t))
+            self._set_progress(35)
+
+            piv_pos, al_pos, st_pos = processar_quantitativo(
+                self.arq_positivo.get(), 'Positivo', lambda m, t='dim': self._log(m, t))
+            self._set_progress(65)
+
+            if piv_bor is None or piv_pos is None:
+                self._log("Falha no processamento dos dados.", 'err')
+                self._set_status("Erro", FG_RED)
+                messagebox.showerror("Erro", "Falha ao processar os arquivos.")
+                return
+
+            arquivo = gerar_consolidado_formatado(
+                piv_pos, piv_bor,
+                al_pos if al_pos is not None else pd.DataFrame(),
+                al_bor if al_bor is not None else pd.DataFrame(),
+                st_pos if st_pos is not None else pd.DataFrame(),
+                st_bor if st_bor is not None else pd.DataFrame(),
+                lambda m, t='dim': self._log(m, t))
+            self._set_progress(100)
+
+            if arquivo:
+                total_al = 0
+                if al_pos is not None: total_al += len(al_pos)
+                if al_bor is not None: total_al += len(al_bor)
+
+                self._log("─" * 50, 'dim')
+                self._log("PROCESSAMENTO CONCLUÍDO COM SUCESSO", 'ok')
+                self._log("─" * 50, 'dim')
+                if total_al:
+                    self._log(f"{total_al} alertas detectados — veja aba ALERTAS", 'warn')
+
+                self._set_status("Concluído", FG_GREEN)
+                messagebox.showinfo(
+                    "Sucesso",
+                    f"✅  Relatório gerado com sucesso!\n\n"
+                    f"Arquivo: {arquivo}\n\n"
+                    f"Abas geradas:\n"
+                    f"  · QUANTITATIVO\n"
+                    f"  · ALERTAS\n"
+                    f"  · FREQUÊNCIA INDIVIDUAL\n"
+                    f"  · CONSOLIDADO\n"
+                    f"  · POSITIVO\n"
+                    f"  · BOREO\n\n"
+                    f"Alertas detectados: {total_al}")
+            else:
+                self._set_status("Erro", FG_RED)
+
+        except PermissionError:
+            self._log("Arquivo está aberto no Excel. Feche e tente novamente.", 'err')
+            self._set_status("Erro — arquivo aberto", FG_RED)
+            messagebox.showerror("Arquivo Aberto", "Feche o arquivo Excel e tente novamente.")
+        except Exception as e:
+            self._log(f"Erro crítico: {str(e)}", 'err')
+            self._set_status("Erro crítico", FG_RED)
+            messagebox.showerror("Erro", f"Erro durante processamento:\n{str(e)}")
+        finally:
+            self.btn_proc.set_state('normal')
+
+
+# ── MAIN ───────────────────────────────────────────────────────────────────────
+
+def main():
+    root = tk.Tk()
+    root.configure(bg=BG_WINDOW)
+
+    try:
+        root.tk.call('tk', 'scaling', 1.5)
+    except:
+        pass
+
+    try:
+        root.iconbitmap(default='')
+    except:
+        pass
+
+    def abrir_app(usuario):
+        """Destrói tela atual e abre o app principal."""
+        for widget in root.winfo_children():
+            widget.destroy()
+        root.geometry("760x800")
+        root.resizable(True, True)
+        ProcessadorApp(root, usuario)
+
+    if DEV_MODE:
+        # Modo dev: pula login, abre direto
+        usuario_dev = {'username': 'dev', 'nome': 'Desenvolvedor', 'role': 'admin'}
+        abrir_app(usuario_dev)
+    elif not auth_db.tem_usuarios():
+        # Primeiro uso: tela de setup
+        root.resizable(False, False)
+        SetupWindow(root, on_complete=abrir_app)
+    else:
+        # Login normal
+        root.resizable(False, False)
+        LoginWindow(root, on_success=abrir_app)
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
